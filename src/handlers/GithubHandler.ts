@@ -191,45 +191,109 @@ export default class GithubHandler {
   }
 
   /* Submissions Methods */
-  async fileExists(path: string, fileName: string): Promise<string | null> {
-    //check if the file exists in the path using the github API
-    const url = `https://api.github.com/repos/${this.username}/${this.repo}/contents/${path}/${fileName}`;
-
-    const uploadedFile = await fetch(url, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${this.accessToken}`,
-        'Content-Type': 'application/json',
-      },
-    })
-      .then((x) => x.json())
-      .catch((err) => console.log(err));
-
-    if (uploadedFile.message === 'Not Found') {
-      return null;
-    }
-    return uploadedFile.sha;
-  }
-  async upload(path: string, fileName: string, content: string, commitMessage: string) {
-    const sha = await this.fileExists(path, fileName);
-    //create a new file with the content
-    const url = `https://api.github.com/repos/${this.username}/${this.repo}/contents/${path}/${fileName}`;
-    const data = {
-      message: commitMessage,
-      content: btoa(unescape(encodeURIComponent(content))),
-      sha, //if the file already exists, we need to pass the sha of the file otherwise it will be null
+  private getAuthHeaders(): Record<string, string> {
+    return {
+      Authorization: `Bearer ${this.accessToken}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/vnd.github+json',
     };
+  }
 
-    await fetch(url, {
-      method: 'PUT',
-      headers: {
-        Authorization: `Bearer ${this.accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(data),
+  private async getDefaultBranch(): Promise<string> {
+    const repo = await fetch(`${this.base_url}/repos/${this.username}/${this.repo}`, {
+      headers: this.getAuthHeaders(),
     })
       .then((x) => x.json())
-      .catch((err) => console.log(err));
+      .catch((err) => {
+        console.log(err);
+        return null;
+      });
+
+    return repo?.default_branch ?? 'main';
+  }
+
+  async commitFiles(files: { path: string; content: string }[], commitMessage: string) {
+    if (!files.length) return;
+
+    const branch = await this.getDefaultBranch();
+    const refUrl = `${this.base_url}/repos/${this.username}/${this.repo}/git/ref/heads/${branch}`;
+    const ref = await fetch(refUrl, { headers: this.getAuthHeaders() })
+      .then((x) => x.json())
+      .catch((err) => {
+        console.log(err);
+        return null;
+      });
+
+    if (!ref?.object?.sha) {
+      console.log('❌ Failed to resolve branch ref for commit');
+      return;
+    }
+
+    const latestCommitSha = ref.object.sha as string;
+    const commit = await fetch(
+      `${this.base_url}/repos/${this.username}/${this.repo}/git/commits/${latestCommitSha}`,
+      { headers: this.getAuthHeaders() },
+    )
+      .then((x) => x.json())
+      .catch((err) => {
+        console.log(err);
+        return null;
+      });
+
+    if (!commit?.tree?.sha) {
+      console.log('❌ Failed to resolve base tree for commit');
+      return;
+    }
+
+    const tree = await fetch(`${this.base_url}/repos/${this.username}/${this.repo}/git/trees`, {
+      method: 'POST',
+      headers: this.getAuthHeaders(),
+      body: JSON.stringify({
+        base_tree: commit.tree.sha,
+        tree: files.map((file) => ({
+          path: file.path,
+          mode: '100644',
+          type: 'blob',
+          content: file.content,
+        })),
+      }),
+    })
+      .then((x) => x.json())
+      .catch((err) => {
+        console.log(err);
+        return null;
+      });
+
+    if (!tree?.sha) {
+      console.log('❌ Failed to create tree for commit');
+      return;
+    }
+
+    const newCommit = await fetch(`${this.base_url}/repos/${this.username}/${this.repo}/git/commits`, {
+      method: 'POST',
+      headers: this.getAuthHeaders(),
+      body: JSON.stringify({
+        message: commitMessage,
+        tree: tree.sha,
+        parents: [latestCommitSha],
+      }),
+    })
+      .then((x) => x.json())
+      .catch((err) => {
+        console.log(err);
+        return null;
+      });
+
+    if (!newCommit?.sha) {
+      console.log('❌ Failed to create commit');
+      return;
+    }
+
+    await fetch(refUrl, {
+      method: 'PATCH',
+      headers: this.getAuthHeaders(),
+      body: JSON.stringify({ sha: newCommit.sha, force: false }),
+    }).catch((err) => console.log(err));
   }
   getDifficultyColor(difficulty: QuestionDifficulty) {
     switch (difficulty) {
@@ -246,52 +310,30 @@ export default class GithubHandler {
       difficulty,
     )}' alt='Difficulty: ${difficulty}' />`;
   }
-  async createReadmeFile(
-    path: string,
+  buildReadmeContent(
     content: string,
-    message: string,
     problemSlug: string,
     questionTitle: string,
     difficulty: QuestionDifficulty,
   ) {
-    //check if that file already exists
-    //if it does, Update the file with the new content
-    //if it doesn't, create a new file with the content
-    const mdContent = `<h2><a href="https://leetcode.com/problems/${problemSlug}">${questionTitle}</a></h2> ${this.createDifficultyBadge(
+    return `<h2><a href="https://leetcode.com/problems/${problemSlug}">${questionTitle}</a></h2> ${this.createDifficultyBadge(
       difficulty,
     )}<hr>${content}`;
-
-    await this.upload(path, 'README.md', mdContent, message);
   }
-  async createNotesFile(path: string, notes: string, message: string, questionTitle: string) {
-    //check if that file already exists
-    //if it does, Update the file with the new content
-    //if it doesn't, create a new file with the content
-    const mdContent = `<h2>${questionTitle} Notes</h2><hr>${notes}`;
 
-    await this.upload(path, 'Notes.md', mdContent, message);
+  buildNotesContent(notes: string, questionTitle: string) {
+    return `<h2>${questionTitle} Notes</h2><hr>${notes}`;
   }
-  async createSolutionFile(
-    path: string,
-    code: string,
-    problemName: string, //the code
-    lang: string, //.py, .cpp, .java etc
-    stats: {
-      memory: number;
-      memoryDisplay: string;
-      memoryPercentile: number;
-      runtime: number;
-      runtimeDisplay: string;
-      runtimePercentile: number;
-    },
-  ) {
-    //check if that file already exists
-    //if it does, Update the file with the new content
-    //if it doesn't, create a new file with the content
-    const msg = `Time: ${stats.runtimeDisplay} (${stats.runtimePercentile.toFixed(2)}%) | Memory: ${
+
+  buildCommitMessage(stats: {
+    memoryDisplay: string;
+    memoryPercentile: number;
+    runtimeDisplay: string;
+    runtimePercentile: number;
+  }) {
+    return `Time: ${stats.runtimeDisplay} (${stats.runtimePercentile.toFixed(2)}%) | Memory: ${
       stats.memoryDisplay
     } (${stats.memoryPercentile.toFixed(2)}%) - LeetSync`;
-    await this.upload(path, `${problemName}${lang}`, code, msg);
   }
 
   async submit(
@@ -300,13 +342,10 @@ export default class GithubHandler {
     if (!this.accessToken || !this.username || !this.repo) return false;
     const {
       code,
-      memory,
       memoryDisplay,
       memoryPercentile,
-      runtime,
       runtimePercentile,
       runtimeDisplay,
-      runtimeDistribution,
       lang,
       statusCode,
       question,
@@ -333,26 +372,33 @@ export default class GithubHandler {
       console.log('❌ Language not supported');
       return false;
     }
-    await this.createReadmeFile(
-      basePath,
-      content,
-      `Added README.md file for ${title}`,
-      titleSlug,
-      title,
-      difficulty,
-    );
+    const files: { path: string; content: string }[] = [
+      {
+        path: `${basePath}/README.md`,
+        content: this.buildReadmeContent(content, titleSlug, title, difficulty),
+      },
+      {
+        path: `${basePath}/${titleSlug}${langExtension}`,
+        content: code,
+      },
+    ];
+
     if (notes && notes?.length) {
-      await this.createNotesFile(basePath, notes, `Added Notes.md file for ${title}`, titleSlug);
+      files.push({
+        path: `${basePath}/Notes.md`,
+        content: this.buildNotesContent(notes, title),
+      });
     }
 
-    await this.createSolutionFile(basePath, code, question.titleSlug, langExtension, {
-      memory,
-      memoryDisplay,
-      memoryPercentile,
-      runtime,
-      runtimeDisplay,
-      runtimePercentile,
-    });
+    await this.commitFiles(
+      files,
+      this.buildCommitMessage({
+        memoryDisplay,
+        memoryPercentile,
+        runtimeDisplay,
+        runtimePercentile,
+      }),
+    );
 
     const todayTimestamp = Date.now();
 
