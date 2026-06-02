@@ -1,3 +1,38 @@
+import { LeetCodeHandler, GithubHandler } from './handlers';
+
+const leetcode = new LeetCodeHandler();
+const github = new GithubHandler();
+const sleep = async (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const processSubmissionSync = async (questionSlug: string) => {
+  let retries = 0;
+  let submission = await leetcode.getSubmission(questionSlug);
+  while (!submission && retries < 3) {
+    retries++;
+    await sleep(retries * 1000);
+    submission = await leetcode.getSubmission(questionSlug);
+  }
+
+  if (!submission) {
+    console.log(`❌ Unable to fetch submission for ${questionSlug}`);
+    return;
+  }
+
+  const now = new Date();
+  const submissionDate = new Date(submission.timestamp * 1000);
+  const diff = now.getTime() - submissionDate.getTime();
+  const diffInMinutes = Math.floor(diff / 1000 / 60);
+
+  if (diffInMinutes > 1) return;
+
+  const isPushed = await github.submit(submission);
+  if (isPushed) {
+    chrome.runtime.sendMessage({ type: 'set-fire-icon' });
+  } else {
+    console.log(`❌ GitHub sync failed for ${questionSlug}`);
+  }
+};
+
 chrome.runtime.onMessage.addListener(function (request, sender, sendResponse) {
   if (request.type === 'set-fire-icon') {
     //set icon to fire then back to normal after 2 second
@@ -20,7 +55,8 @@ chrome.runtime.onMessage.addListener(function (request, sender, sendResponse) {
 });
 chrome.cookies.get({ name: 'LEETCODE_SESSION', url: 'https://leetcode.com/' }, function (cookie) {
   if (!cookie) return;
-  chrome.storage.sync.set({ leetcode_session: cookie.value }, () => {
+  // Session cookies can update frequently; keep this in local storage to avoid sync write quotas.
+  chrome.storage.local.set({ leetcode_session: cookie.value }, () => {
     console.log(`Leetcode Synced Successfully`);
   });
 });
@@ -30,7 +66,11 @@ chrome.cookies.onChanged.addListener(function (info) {
   //get LEETCODE_SESSION cookie
   if (cookie.name === 'LEETCODE_SESSION') {
     //save cookie value to local storage
-    chrome.storage.sync.set({ leetcode_session: cookie?.value || null }, () => {
+    chrome.storage.local.set({ leetcode_session: cookie?.value || null }, () => {
+      if (chrome.runtime.lastError) {
+        console.log('❌ Failed to persist LEETCODE_SESSION', chrome.runtime.lastError.message);
+        return;
+      }
       console.log(`Leetcode Re-Synced Successfully`);
     });
   }
@@ -38,20 +78,6 @@ chrome.cookies.onChanged.addListener(function (info) {
 chrome.storage.sync.onChanged.addListener((changes) => {
   console.log(`🚀 ~ file: background.ts:68 ~ changes:`, JSON.stringify(changes, null, 2));
 });
-
-export const sendMessageToContentScript = (type: string, data: any) => {
-  chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
-    if (!tabs.length || !tabs[0].id) return;
-    chrome.tabs.sendMessage(tabs[0].id, { type, data }, function (response) {
-      if (chrome.runtime.lastError) {
-        console.log(chrome.runtime.lastError.message);
-        // Handle the error here
-        return;
-      }
-      console.log(`✅ Acknowledged`, response);
-    });
-  });
-};
 
 // Listen for submit request
 chrome.webRequest.onCompleted.addListener(
@@ -64,10 +90,10 @@ chrome.webRequest.onCompleted.addListener(
     ) {
       const questionSlug = details.url.match(/\/problems\/(.*)\/submit/)?.[1] ?? null;
       if (!questionSlug) return;
-      // Wait 5 secs to complete the checks
-      // Send a message to the content script to get the submission
+
+      // Wait a bit for LeetCode to finish processing, then sync directly from background.
       setTimeout(() => {
-        sendMessageToContentScript('get-submission', { questionSlug });
+        processSubmissionSync(questionSlug);
       }, 5000);
     }
   },

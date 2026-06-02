@@ -199,101 +199,127 @@ export default class GithubHandler {
     };
   }
 
+  private async fetchGithubJson(url: string, init?: RequestInit, context?: string): Promise<any> {
+    try {
+      const response = await fetch(url, init);
+      const payload = await response.json().catch(() => null);
+
+      if (!response.ok) {
+        console.log(
+          `❌ GitHub API error (${context ?? 'request'}) status=${response.status} url=${url}`,
+          payload,
+        );
+      }
+
+      return payload;
+    } catch (error) {
+      console.log(`❌ GitHub request failed (${context ?? 'request'})`, error);
+      return null;
+    }
+  }
+
   private async getDefaultBranch(): Promise<string> {
-    const repo = await fetch(`${this.base_url}/repos/${this.username}/${this.repo}`, {
-      headers: this.getAuthHeaders(),
-    })
-      .then((x) => x.json())
-      .catch((err) => {
-        console.log(err);
-        return null;
-      });
+    const repo = await this.fetchGithubJson(
+      `${this.base_url}/repos/${this.username}/${this.repo}`,
+      { headers: this.getAuthHeaders() },
+      'getDefaultBranch',
+    );
 
     return repo?.default_branch ?? 'main';
   }
 
-  async commitFiles(files: { path: string; content: string }[], commitMessage: string) {
-    if (!files.length) return;
+  async commitFiles(
+    files: { path: string; content: string }[],
+    commitMessage: string,
+  ): Promise<boolean> {
+    if (!files.length) return false;
 
     const branch = await this.getDefaultBranch();
-    const refUrl = `${this.base_url}/repos/${this.username}/${this.repo}/git/ref/heads/${branch}`;
-    const ref = await fetch(refUrl, { headers: this.getAuthHeaders() })
-      .then((x) => x.json())
-      .catch((err) => {
-        console.log(err);
-        return null;
-      });
+    const refUrl = `${this.base_url}/repos/${this.username}/${this.repo}/git/refs/heads/${branch}`;
+    const ref = await this.fetchGithubJson(
+      refUrl,
+      { headers: this.getAuthHeaders() },
+      'resolveBranchRef',
+    );
 
     if (!ref?.object?.sha) {
       console.log('❌ Failed to resolve branch ref for commit');
-      return;
+      return false;
     }
 
     const latestCommitSha = ref.object.sha as string;
-    const commit = await fetch(
+    const commit = await this.fetchGithubJson(
       `${this.base_url}/repos/${this.username}/${this.repo}/git/commits/${latestCommitSha}`,
       { headers: this.getAuthHeaders() },
-    )
-      .then((x) => x.json())
-      .catch((err) => {
-        console.log(err);
-        return null;
-      });
+      'getLatestCommit',
+    );
 
     if (!commit?.tree?.sha) {
       console.log('❌ Failed to resolve base tree for commit');
-      return;
+      return false;
     }
 
-    const tree = await fetch(`${this.base_url}/repos/${this.username}/${this.repo}/git/trees`, {
-      method: 'POST',
-      headers: this.getAuthHeaders(),
-      body: JSON.stringify({
-        base_tree: commit.tree.sha,
-        tree: files.map((file) => ({
-          path: file.path,
-          mode: '100644',
-          type: 'blob',
-          content: file.content,
-        })),
-      }),
-    })
-      .then((x) => x.json())
-      .catch((err) => {
-        console.log(err);
-        return null;
-      });
+    const tree = await this.fetchGithubJson(
+      `${this.base_url}/repos/${this.username}/${this.repo}/git/trees`,
+      {
+        method: 'POST',
+        headers: this.getAuthHeaders(),
+        body: JSON.stringify({
+          base_tree: commit.tree.sha,
+          tree: files.map((file) => ({
+            path: file.path,
+            mode: '100644',
+            type: 'blob',
+            content: file.content,
+          })),
+        }),
+      },
+      'createTree',
+    );
 
     if (!tree?.sha) {
       console.log('❌ Failed to create tree for commit');
-      return;
+      return false;
     }
 
-    const newCommit = await fetch(`${this.base_url}/repos/${this.username}/${this.repo}/git/commits`, {
-      method: 'POST',
-      headers: this.getAuthHeaders(),
-      body: JSON.stringify({
-        message: commitMessage,
-        tree: tree.sha,
-        parents: [latestCommitSha],
-      }),
-    })
-      .then((x) => x.json())
-      .catch((err) => {
-        console.log(err);
-        return null;
-      });
+    const newCommit = await this.fetchGithubJson(
+      `${this.base_url}/repos/${this.username}/${this.repo}/git/commits`,
+      {
+        method: 'POST',
+        headers: this.getAuthHeaders(),
+        body: JSON.stringify({
+          message: commitMessage,
+          tree: tree.sha,
+          parents: [latestCommitSha],
+        }),
+      },
+      'createCommit',
+    );
 
     if (!newCommit?.sha) {
       console.log('❌ Failed to create commit');
-      return;
+      return false;
     }
 
-    await fetch(refUrl, {
-      method: 'PATCH',
-      headers: this.getAuthHeaders(),
-      body: JSON.stringify({ sha: newCommit.sha, force: false }),
-    }).catch((err) => console.log(err));
+    try {
+      const refUpdateResp = await fetch(refUrl, {
+        method: 'PATCH',
+        headers: this.getAuthHeaders(),
+        body: JSON.stringify({ sha: newCommit.sha, force: false }),
+      });
+
+      if (!refUpdateResp.ok) {
+        const payload = await refUpdateResp.json().catch(() => null);
+        console.log('❌ Failed to update branch ref for commit', payload);
+        return false;
+      }
+    } catch (err) {
+      console.log(err);
+      return false;
+    }
+
+    console.log(`✅ Pushed LeetCode submission to ${this.username}/${this.repo} on ${branch}`);
+    return true;
   }
   getDifficultyColor(difficulty: QuestionDifficulty) {
     switch (difficulty) {
@@ -390,7 +416,7 @@ export default class GithubHandler {
       });
     }
 
-    await this.commitFiles(
+    const didCommit = await this.commitFiles(
       files,
       this.buildCommitMessage({
         memoryDisplay,
@@ -399,6 +425,11 @@ export default class GithubHandler {
         runtimePercentile,
       }),
     );
+
+    if (!didCommit) {
+      console.log('❌ Failed to commit files to GitHub');
+      return false;
+    }
 
     const todayTimestamp = Date.now();
 

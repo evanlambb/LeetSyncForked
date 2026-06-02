@@ -31,6 +31,10 @@ chrome.runtime.onMessage.addListener(async function (request, _s, _sendResponse)
     const isPushed = await github.submit(submission);
     if (isPushed) {
       chrome.runtime.sendMessage({ type: 'set-fire-icon' });
+    } else {
+      console.log(
+        `❌ GitHub sync failed for ${questionSlug}. Check service worker logs for GitHub API errors.`,
+      );
     }
   }
 });
